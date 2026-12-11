@@ -158,6 +158,21 @@ export const vscodeExtensionSpec: TaintSpec = {
             taintAllProperties: true,
         },
 
+        {
+            kind: "callReturnValue",
+            pattern: "vscode.window.showOpenDialog",
+            requireAPIIdentity: true,
+            taintAllProperties: true,
+            description: "File or directory URI selected in an open dialog (path may be attacker-controlled)",
+        },
+        {
+            kind: "callReturnValue",
+            pattern: "vscode.window.showSaveDialog",
+            requireAPIIdentity: true,
+            taintAllProperties: true,
+            description: "Destination URI selected in a save dialog (path may be attacker-controlled)",
+        },
+
         // Clipboard
         {
             kind: "callReturnValue",

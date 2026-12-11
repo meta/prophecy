@@ -7173,6 +7173,14 @@ export class TaintTracker {
     }
 
     private isPromiseReturningCall(expr: ts.CallExpression): boolean {
+        // VS Code dialogs return Thenable, not the built-in Promise type.
+        // Preserve fulfillment callbacks even when editor declarations are absent.
+        if (
+            this.apiIdentity.matchesAPI(expr.expression, "vscode.window.showOpenDialog") ||
+            this.apiIdentity.matchesAPI(expr.expression, "vscode.window.showSaveDialog")
+        ) {
+            return true;
+        }
         const isNativePromise = (type: ts.Type): boolean => {
             const members = type.isUnion() ? type.types : [type];
             return members.every(
