@@ -139,6 +139,24 @@ describe("E2E: Deeplink RCE Detection (projectDir)", () => {
             expect(result.findings[0].sink.categories).toContain("rce");
         });
 
+        it("file-picker-rce: tracks open/save selections into the shell, not the fixed executable", async () => {
+            const result = await analyzeFixture("file-picker-rce");
+            const rce = result.findings.filter((finding) => finding.sink.categories.includes("rce"));
+            expect(result.findings).toHaveLength(4);
+            expect(rce).toHaveLength(2);
+            expect(new Set(rce.map((finding) => finding.source.pattern))).toEqual(
+                new Set(["vscode.window.showOpenDialog", "vscode.window.showSaveDialog"]),
+            );
+            expect(rce.every((finding) => finding.sink.name === "execSync")).toBe(true);
+            expect(rce.every((finding) => path.basename(finding.sourceLocation.fileName) === "extension.ts")).toBe(
+                true,
+            );
+            expect(rce.every((finding) => path.basename(finding.sinkLocation.fileName) === "extension.ts")).toBe(true);
+            expect(result.findings.filter((finding) => finding.sink.name === "execFileSync_args")).toHaveLength(2);
+            expect(result.syntaxErrors).toEqual([]);
+            expect(result.skippedEntryPoints).toEqual([]);
+        });
+
         it("filename-source-rce: treats directory listings as tainted and reaches spawn with shell:true", async () => {
             const result = await analyzeFixture("filename-source-rce");
             expect(result.findings.length).toBeGreaterThanOrEqual(1);
