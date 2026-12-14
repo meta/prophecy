@@ -516,6 +516,62 @@ export class InterproceduralAnalyzer implements InterproceduralContext {
         return inert;
     }
 
+    /** Even a prototype alias can be mutated by an unresolved call in another module. */
+    private affectsArraySortBuiltins(node: ts.Node): boolean {
+        const prototypeReceiver =
+            ts.isPropertyAccessExpression(node) && node.name.text === "prototype"
+                ? node.expression
+                : ts.isElementAccessExpression(node) &&
+                    ts.isStringLiteralLike(node.argumentExpression) &&
+                    node.argumentExpression.text === "prototype"
+                  ? node.expression
+                  : undefined;
+        const assignedGlobal =
+            ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+                ? unwrapExpression(node.left)
+                : undefined;
+        const prototypeMember = prototypeReceiver && node.parent;
+        const otherMember =
+            prototypeMember &&
+            ((ts.isPropertyAccessExpression(prototypeMember) && prototypeMember.name.text !== "sort") ||
+                (ts.isElementAccessExpression(prototypeMember) &&
+                    ts.isStringLiteralLike(prototypeMember.argumentExpression) &&
+                    prototypeMember.argumentExpression.text !== "sort"));
+        const prototypeLookup =
+            ts.isCallExpression(node) &&
+            (APIIdentityCache.forChecker(this.checker).importedName(node.expression)?.endsWith(".getPrototypeOf") ===
+                true ||
+                (ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "getPrototypeOf"));
+        const constructorAccess =
+            (ts.isPropertyAccessExpression(node) && node.name.text === "constructor") ||
+            (ts.isElementAccessExpression(node) &&
+                ts.isStringLiteralLike(node.argumentExpression) &&
+                node.argumentExpression.text === "constructor");
+        const legacyPrototype =
+            (ts.isPropertyAccessExpression(node) && node.name.text === "__proto__") ||
+            (ts.isElementAccessExpression(node) &&
+                ts.isStringLiteralLike(node.argumentExpression) &&
+                node.argumentExpression.text === "__proto__");
+        const prototypeUse = prototypeReceiver != null || prototypeLookup || legacyPrototype || constructorAccess;
+        const candidate =
+            otherMember || (prototypeUse && this.inertPrototypeUse(node))
+                ? assignedGlobal
+                : (prototypeReceiver ?? assignedGlobal);
+        const unwrapped = candidate && unwrapExpression(candidate);
+        const identity = unwrapped && APIIdentityCache.forChecker(this.checker).importedName(unwrapped);
+        const type = candidate && this.checker.getTypeAtLocation(candidate);
+        const constructor = type?.getSymbol();
+        return (
+            ((prototypeLookup || legacyPrototype || constructorAccess) && !this.inertPrototypeUse(node)) ||
+            (candidate != null &&
+                (identity === "Array" ||
+                    identity === "globalThis.Array" ||
+                    (prototypeReceiver != null && (type!.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0))) ||
+            (constructor?.getName() === "ArrayConstructor" &&
+                constructor.declarations?.some((declaration) => declaration.getSourceFile().hasNoDefaultLib) === true)
+        );
+    }
+
     /**
      * Index the class hierarchy used for abstract and interface dispatch.
      * Include all project source files so implementations in other modules
@@ -528,64 +584,7 @@ export class InterproceduralAnalyzer implements InterproceduralContext {
             this.walkTree(file, (node) => {
                 if (!this.arrayFromBuiltinOverride && this.affectsArrayFromBuiltins(node))
                     this.arrayFromBuiltinOverride = true;
-                const prototypeReceiver =
-                    ts.isPropertyAccessExpression(node) && node.name.text === "prototype"
-                        ? node.expression
-                        : ts.isElementAccessExpression(node) &&
-                            ts.isStringLiteralLike(node.argumentExpression) &&
-                            node.argumentExpression.text === "prototype"
-                          ? node.expression
-                          : undefined;
-                const assignedGlobal =
-                    ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
-                        ? unwrapExpression(node.left)
-                        : undefined;
-                const prototypeMember = prototypeReceiver && node.parent;
-                const otherMember =
-                    prototypeMember &&
-                    ((ts.isPropertyAccessExpression(prototypeMember) && prototypeMember.name.text !== "sort") ||
-                        (ts.isElementAccessExpression(prototypeMember) &&
-                            ts.isStringLiteralLike(prototypeMember.argumentExpression) &&
-                            prototypeMember.argumentExpression.text !== "sort"));
-                const prototypeLookup =
-                    ts.isCallExpression(node) &&
-                    (APIIdentityCache.forChecker(this.checker)
-                        .importedName(node.expression)
-                        ?.endsWith(".getPrototypeOf") === true ||
-                        (ts.isPropertyAccessExpression(node.expression) &&
-                            node.expression.name.text === "getPrototypeOf"));
-                const constructorAccess =
-                    (ts.isPropertyAccessExpression(node) && node.name.text === "constructor") ||
-                    (ts.isElementAccessExpression(node) &&
-                        ts.isStringLiteralLike(node.argumentExpression) &&
-                        node.argumentExpression.text === "constructor");
-                const legacyPrototype =
-                    (ts.isPropertyAccessExpression(node) && node.name.text === "__proto__") ||
-                    (ts.isElementAccessExpression(node) &&
-                        ts.isStringLiteralLike(node.argumentExpression) &&
-                        node.argumentExpression.text === "__proto__");
-                const prototypeUse =
-                    prototypeReceiver != null || prototypeLookup || legacyPrototype || constructorAccess;
-                const candidate =
-                    otherMember || (prototypeUse && this.inertPrototypeUse(node))
-                        ? assignedGlobal
-                        : (prototypeReceiver ?? assignedGlobal);
-                const unwrapped = candidate && unwrapExpression(candidate);
-                const identity = unwrapped && APIIdentityCache.forChecker(this.checker).importedName(unwrapped);
-                const type = candidate && this.checker.getTypeAtLocation(candidate);
-                const constructor = type?.getSymbol();
-                if (
-                    ((prototypeLookup || legacyPrototype || constructorAccess) && !this.inertPrototypeUse(node)) ||
-                    (candidate &&
-                        (identity === "Array" ||
-                            identity === "globalThis.Array" ||
-                            (prototypeReceiver && (type!.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0))) ||
-                    (constructor?.getName() === "ArrayConstructor" &&
-                        constructor.declarations?.some((declaration) => declaration.getSourceFile().hasNoDefaultLib))
-                ) {
-                    // Even a prototype alias can be mutated by an unresolved call in another module.
-                    this.arrayPrototypeAccess = true;
-                }
+                if (!this.arrayPrototypeAccess && this.affectsArraySortBuiltins(node)) this.arrayPrototypeAccess = true;
                 if (ts.isObjectLiteralExpression(node)) this.indexLiteralImplementations(node);
                 this.indexStoredCallbacks(node);
                 if (!ts.isClassLike(node) && !ts.isInterfaceDeclaration(node)) return;

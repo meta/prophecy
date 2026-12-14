@@ -27,6 +27,24 @@ function parseCalls(source: string) {
 describe("API identity memoization", () => {
     beforeAll(initTaintValueHashing);
 
+    it("reuses canonical module names within a checker", () => {
+        const cache = APIIdentityCache.forChecker({} as ts.TypeChecker);
+        const examples = [
+            ["", ""],
+            ["child_process.exec", "child_process.exec"],
+            ["node:fs-extra.readFile", "fs.readFile"],
+            ["fs/promises.readFile", "fs.readFile"],
+            ["node-fetch.default", "fetch"],
+            ["undici.fetch", "fetch"],
+            ["/deps/node_modules/@types/express-serve-static-core/index.Request", "express.Request"],
+            ["vscode-languageclient/node.LanguageClient", "vscode-languageclient.LanguageClient"],
+        ];
+        for (let pass = 0; pass < 2; pass++) {
+            for (const [name, expected] of examples) expect(cache.canonicalName(name)).toBe(expected);
+        }
+        expect(APIIdentityCache.forChecker({} as ts.TypeChecker)).not.toBe(cache);
+    });
+
     it("retains aliases, computed paths and globals while rejecting local and cyclic roots", () => {
         const { checker, calls } = parseCalls(`
             import { exec as run } from "child_process";

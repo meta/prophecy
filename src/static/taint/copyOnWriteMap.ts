@@ -5,17 +5,40 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+interface MapBacking<K, V> {
+    entries: Map<K, V>;
+    shared: boolean;
+    identity: object;
+}
+
+const identityValue = <V>(value: V): V => value;
+const emptyBackings = new WeakMap<object, MapBacking<never, never>>();
+
+function emptyBacking<K, V>(owner: (value: V) => V): MapBacking<K, V> {
+    let backing = emptyBackings.get(owner);
+    if (!backing) {
+        // Empty storage is shared only by maps with the same ownership policy.
+        // It stays shared so the first write always detaches.
+        backing = { entries: new Map<never, never>(), shared: true, identity: {} };
+        emptyBackings.set(owner, backing);
+    }
+    return backing as MapBacking<K, V>;
+}
+
 /** Values must be immutable; forks share entries until a map changes. */
 export class CopyOnWriteMap<K, V> extends Map<K, V> {
-    private backing: { entries: Map<K, V>; shared: boolean; identity: object };
+    private backing: MapBacking<K, V>;
     private iterators = 0;
 
     constructor(
         entries?: Iterable<readonly [K, V]>,
-        private readonly ownValue: (value: V) => V = (value) => value,
+        private readonly ownValue: (value: V) => V = identityValue,
     ) {
         super();
-        this.backing = { entries: this.copyEntries(entries), shared: false, identity: {} };
+        this.backing =
+            entries == null
+                ? emptyBacking(this.ownValue)
+                : { entries: this.copyEntries(entries), shared: false, identity: {} };
     }
 
     private copyEntries(entries?: Iterable<readonly [K, V]>): Map<K, V> {
@@ -94,7 +117,7 @@ export class CopyOnWriteMap<K, V> extends Map<K, V> {
 
     clear(): void {
         if (this.size === 0) return;
-        if (this.backing.shared) this.backing = { entries: new Map(), shared: false, identity: {} };
+        if (this.backing.shared) this.backing = emptyBacking(this.ownValue);
         else {
             this.backing.entries.clear();
             this.backing.identity = {};

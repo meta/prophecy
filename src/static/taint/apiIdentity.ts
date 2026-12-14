@@ -76,6 +76,7 @@ export class APIIdentityCache {
     private accessNames = new WeakMap<ts.Expression, string>();
     private externalSymbols = new WeakMap<ts.Expression, boolean>();
     private externalRoots = new WeakMap<ts.Expression, boolean>();
+    private canonicalNames = new Map<string, string>();
     private patterns = new Map<string, Pattern>();
     private matches = new WeakMap<ts.Expression, Map<string, { strict?: Match; loose?: Match }>>();
     private registrationFields = new Map<ReceiverIdentity, Map<string, ReceiverIdentity>>();
@@ -92,6 +93,15 @@ export class APIIdentityCache {
             this.caches.set(checker, cache);
         }
         return cache;
+    }
+
+    canonicalName(name: string): string {
+        let canonical = this.canonicalNames.get(name);
+        if (canonical == null) {
+            canonical = canonicalModuleApiName(name);
+            this.canonicalNames.set(name, canonical);
+        }
+        return canonical;
     }
 
     pattern(text: string): Pattern {
@@ -173,7 +183,7 @@ export class APIIdentityCache {
     importedName(expr: ts.Expression): string | undefined {
         if (this.importedNames.has(expr)) return this.importedNames.get(expr);
         const resolved = this.rawImportedName(expr);
-        const name = resolved == null ? undefined : canonicalModuleApiName(resolved);
+        const name = resolved == null ? undefined : this.canonicalName(resolved);
         this.importedNames.set(expr, name);
         return name;
     }
@@ -188,7 +198,7 @@ export class APIIdentityCache {
 
     /** Identity for opt-in API rules; unknown or locally shadowed names do not match. */
     matchesAPI(expr: ts.Expression, pattern: string): boolean {
-        const expected = canonicalModuleApiName(pattern);
+        const expected = this.canonicalName(pattern);
         if (expected === "fetch") {
             if (!this.builtinCandidates.has(expr)) {
                 this.builtinCandidates.set(expr, this.resolveBuiltinName(expr, false, new Set()));
@@ -791,7 +801,7 @@ export class APIIdentityCache {
     registrationName(expr: ts.Expression): string | undefined {
         if (this.registrationNames.has(expr)) return this.registrationNames.get(expr);
         const resolved = this.resolveRegistrationName(expr, new Set());
-        const name = resolved == null ? undefined : canonicalModuleApiName(resolved);
+        const name = resolved == null ? undefined : this.canonicalName(resolved);
         this.registrationNames.set(expr, name);
         return name;
     }
@@ -881,7 +891,7 @@ export class APIIdentityCache {
     }
 
     private factoryResult(name: string, expression: ts.CallExpression | ts.NewExpression): string | undefined {
-        const api = canonicalModuleApiName(name);
+        const api = this.canonicalName(name);
         const factories: Record<string, string> = {
             express: "express.Application",
             "express.default": "express.Application",
@@ -921,7 +931,7 @@ export class APIIdentityCache {
             if (!file.isDeclarationFile) continue;
             if (file.hasNoDefaultLib) return symbol.getName();
             if (ts.isModuleDeclaration(declaration) && ts.isStringLiteral(declaration.name)) {
-                return canonicalModuleApiName(declaration.name.text);
+                return this.canonicalName(declaration.name.text);
             }
             let module: string | undefined;
             for (let parent: ts.Node | undefined = declaration.parent; parent; parent = parent.parent) {
@@ -945,7 +955,7 @@ export class APIIdentityCache {
                 ts.isIdentifier(declaration.parent.name)
                     ? declaration.parent.name.text
                     : symbol.getName();
-            const name = canonicalModuleApiName(`${module}.${declaredName}`);
+            const name = this.canonicalName(`${module}.${declaredName}`);
             const aliases: Record<string, string> = {
                 "electron.IpcMain": "electron.ipcMain",
                 "electron.App": "electron.app",

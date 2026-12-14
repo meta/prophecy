@@ -7,7 +7,8 @@
 
 import * as ts from "typescript";
 import { CopyOnWriteMap } from "./copyOnWriteMap";
-import { APIIdentityCache, canonicalModuleApiName } from "./apiIdentity";
+import { InstanceOrigins } from "./instanceOrigins";
+import { APIIdentityCache } from "./apiIdentity";
 import {
     TaintSpec,
     SourceSpec,
@@ -284,12 +285,31 @@ export function forkInstanceStates(
 
 type InstanceMerger = (instances: InstanceState[]) => InstanceState | undefined;
 
+function unionValues<T>(left: readonly T[] | undefined, right: readonly T[] | undefined): T[] {
+    if (!left?.length) return !right?.length ? [] : right.length === 1 ? [right[0]] : [...new Set(right)];
+    if (!right?.length) return left.length === 1 ? [left[0]] : [...new Set(left)];
+    if (left.length === 1 && right.length === 1) {
+        return left[0] === right[0] || Object.is(left[0], right[0]) ? [left[0]] : [left[0], right[0]];
+    }
+    const values = new Set(left);
+    for (const value of right) values.add(value);
+    return [...values];
+}
+
 /**
  * Union by declaration. Values of one declaration reached on different paths
  * keep the captured taint of every path. Captured instances are merged with
  * `mergeInstances` when given; past the merge depth bound the first is kept.
  */
 function unionFunctionValues(lists: FunctionValue[][], mergeInstances?: InstanceMerger): FunctionValue[] {
+    let count = 0;
+    let only: FunctionValue | undefined;
+    for (const list of lists) {
+        count += list.length;
+        if (list.length) only = list[0];
+    }
+    if (count === 0) return [];
+    if (count === 1) return [only!];
     const byDeclaration = new Map<ts.Node, FunctionValue[]>();
     for (const list of lists) {
         for (const value of list) {
@@ -457,7 +477,8 @@ function mergeInstanceStatesAtDepth(
         if (nested) merged.fieldInstances.set(symbol, nested);
     }
     for (const [key, candidates] of nestedElements) {
-        if ([BINDING_OBJECT_SHAPE, BINDING_ARRAY_SHAPE].includes(key) && candidates.length !== unique.length) continue;
+        if ((key === BINDING_OBJECT_SHAPE || key === BINDING_ARRAY_SHAPE) && candidates.length !== unique.length)
+            continue;
         const values = isBindingPayload(key)
             ? unique.map((owner) => owner.elementInstances.get(key) ?? missingBindingPayload(owner, key))
             : candidates;
@@ -706,7 +727,7 @@ export class TaintTracker {
     private currentThisInstance: InstanceState | undefined;
 
     private expressionInstanceState: Map<ts.Expression, InstanceState> = new Map();
-    private instanceOrigins = new WeakMap<InstanceState, InstanceState>();
+    private instanceOrigins = new InstanceOrigins();
     private normalizedStates = new WeakSet<object>();
     private cleanBindings = new Set<ts.Symbol>();
     private cleanExpressions = new WeakSet<ts.Expression>();
@@ -737,7 +758,7 @@ export class TaintTracker {
     private breakTargets: { kind: "loop" | "switch"; exits: LoopAnalysisState[] }[] = [];
     private registeredCommandClosures = new Map<
         ts.ArrowFunction | ts.FunctionExpression,
-        { environment: LoopAnalysisState; origins: Map<ts.Symbol, Set<InstanceState>> }
+        { environment: LoopAnalysisState; origins: Map<ts.Symbol, Set<number>> }
     >();
 
     constructor(
@@ -1369,7 +1390,7 @@ export class TaintTracker {
                 functions: [],
             };
             clones.set(instance, clone);
-            this.instanceOrigins.set(clone, this.instanceOrigins.get(instance) ?? instance);
+            this.instanceOrigins.initialize(clone, this.instanceOrigins.get(instance));
             for (const value of instance.functions) {
                 const capturedInstances = new Map<ts.Symbol, InstanceState>();
                 for (const [symbol, nested] of value.capturedInstances) {
@@ -1391,22 +1412,20 @@ export class TaintTracker {
             return clone;
         };
 
+        const cloneBindings = <K>(bindings: Map<K, InstanceState>): Map<K, InstanceState> => {
+            const result = new Map<K, InstanceState>();
+            for (const [key, instance] of bindings) result.set(key, cloneInstance(instance));
+            return result;
+        };
+
         return {
             taints: forkTaintState(source.taints),
-            instanceBindings: new Map(
-                [...source.instanceBindings].map(([symbol, instance]) => [symbol, cloneInstance(instance)]),
-            ),
-            expressionInstances: new Map(
-                [...source.expressionInstances].map(([expression, instance]) => [expression, cloneInstance(instance)]),
-            ),
-            moduleInstances: new Map(
-                [...source.moduleInstances].map(([symbol, instance]) => [symbol, cloneInstance(instance)]),
-            ),
+            instanceBindings: cloneBindings(source.instanceBindings),
+            expressionInstances: cloneBindings(source.expressionInstances),
+            moduleInstances: cloneBindings(source.moduleInstances),
             currentThisInstance: source.currentThisInstance ? cloneInstance(source.currentThisInstance) : undefined,
             cleanBindings: new Set(source.cleanBindings),
-            completionValues:
-                source.completionValues &&
-                new Map([...source.completionValues].map(([key, value]) => [key, cloneInstance(value)])),
+            completionValues: source.completionValues && cloneBindings(source.completionValues),
         };
     }
 
@@ -1436,11 +1455,14 @@ export class TaintTracker {
             const cached = byRight.get(right);
             if (cached) return cached;
 
-            const merged = createInstanceState();
-            merged.apiTypes = [...new Set([...(left.apiTypes ?? []), ...(right.apiTypes ?? [])])].sort();
-            merged.classDeclarations = [
-                ...new Set([...(left.classDeclarations ?? []), ...(right.classDeclarations ?? [])]),
-            ];
+            const merged: InstanceState = {
+                fields: this.mergeLoopStates(left.fields, right.fields),
+                fieldInstances: new Map(),
+                elementInstances: new Map(),
+                functions: [],
+            };
+            merged.apiTypes = unionValues(left.apiTypes, right.apiTypes).sort();
+            merged.classDeclarations = unionValues(left.classDeclarations, right.classDeclarations);
             merged.classDeclarationsUnknown =
                 left.classDeclarationsUnknown ||
                 right.classDeclarationsUnknown ||
@@ -1449,82 +1471,79 @@ export class TaintTracker {
                 undefined;
             merged.hostCallback = left.hostCallback === right.hostCallback ? left.hostCallback : undefined;
             merged.valueExpression = left.valueExpression === right.valueExpression ? left.valueExpression : undefined;
-            const ranges = [left.taintedElementsFromIndex, right.taintedElementsFromIndex].filter(
-                (index): index is number => index != null,
-            );
-            if (ranges.length) merged.taintedElementsFromIndex = Math.min(...ranges);
-            merged.valueTaints = [
-                ...new Map(
-                    [...(left.valueTaints ?? []), ...(right.valueTaints ?? [])].map((taint) => [
-                        this.taintFactKey(taint),
-                        taint,
-                    ]),
-                ).values(),
-            ];
+            const leftRange = left.taintedElementsFromIndex;
+            const rightRange = right.taintedElementsFromIndex;
+            if (leftRange != null || rightRange != null) {
+                merged.taintedElementsFromIndex =
+                    leftRange == null ? rightRange : rightRange == null ? leftRange : Math.min(leftRange, rightRange);
+            }
+            merged.valueTaints = this.mergeLoopValueTaints(left.valueTaints, right.valueTaints);
             byRight.set(right, merged);
-            const leftOrigin = this.instanceOrigins.get(left) ?? left;
-            const rightOrigin = this.instanceOrigins.get(right) ?? right;
-            if (leftOrigin === rightOrigin) this.instanceOrigins.set(merged, leftOrigin);
-            merged.fields = this.mergeLoopStates(left.fields, right.fields);
-            merged.functions = unionFunctionValues(
-                [left.functions, right.functions],
-                depth < MAX_INSTANCE_MERGE_DEPTH
-                    ? (nested) => nested.reduce((a, b) => mergeInstances(a, b, depth + 1))
-                    : undefined,
-            );
+            const leftOrigin = this.instanceOrigins.get(left);
+            const rightOrigin = this.instanceOrigins.get(right);
+            if (leftOrigin === rightOrigin) this.instanceOrigins.initialize(merged, leftOrigin);
+            if (left.functions.length || right.functions.length) {
+                merged.functions = unionFunctionValues(
+                    [left.functions, right.functions],
+                    depth < MAX_INSTANCE_MERGE_DEPTH
+                        ? (nested) => nested.reduce((a, b) => mergeInstances(a, b, depth + 1))
+                        : undefined,
+                );
+            }
             if (depth >= MAX_INSTANCE_MERGE_DEPTH) return merged;
 
-            for (const symbol of new Set([...left.fieldInstances.keys(), ...right.fieldInstances.keys()])) {
-                const leftNested = left.fieldInstances.get(symbol);
+            for (const [symbol, leftNested] of left.fieldInstances) {
                 const rightNested = right.fieldInstances.get(symbol);
-                const nested =
-                    leftNested && rightNested
-                        ? mergeInstances(leftNested, rightNested, depth + 1)
-                        : (leftNested ?? rightNested);
-                if (nested) merged.fieldInstances.set(symbol, nested);
+                merged.fieldInstances.set(
+                    symbol,
+                    rightNested ? mergeInstances(leftNested, rightNested, depth + 1) : leftNested,
+                );
             }
-            for (const key of new Set([...left.elementInstances.keys(), ...right.elementInstances.keys()])) {
-                if (
-                    [BINDING_OBJECT_SHAPE, BINDING_ARRAY_SHAPE].includes(key) &&
-                    (!left.elementInstances.has(key) || !right.elementInstances.has(key))
-                )
+            for (const [symbol, rightNested] of right.fieldInstances) {
+                if (!left.fieldInstances.has(symbol)) merged.fieldInstances.set(symbol, rightNested);
+            }
+            for (const [key, leftNested] of left.elementInstances) {
+                if ((key === BINDING_OBJECT_SHAPE || key === BINDING_ARRAY_SHAPE) && !right.elementInstances.has(key))
                     continue;
-                const leftNested =
-                    left.elementInstances.get(key) ??
-                    (isBindingPayload(key) ? missingBindingPayload(left, key) : undefined);
                 const rightNested =
                     right.elementInstances.get(key) ??
                     (isBindingPayload(key) ? missingBindingPayload(right, key) : undefined);
-                const nested =
-                    leftNested && rightNested
-                        ? mergeInstances(leftNested, rightNested, depth + 1)
-                        : (leftNested ?? rightNested);
-                if (nested) merged.elementInstances.set(key, nested);
+                merged.elementInstances.set(
+                    key,
+                    rightNested ? mergeInstances(leftNested, rightNested, depth + 1) : leftNested,
+                );
+            }
+            for (const [key, rightNested] of right.elementInstances) {
+                if (left.elementInstances.has(key) || key === BINDING_OBJECT_SHAPE || key === BINDING_ARRAY_SHAPE)
+                    continue;
+                const leftNested = isBindingPayload(key) ? missingBindingPayload(left, key) : undefined;
+                merged.elementInstances.set(
+                    key,
+                    leftNested ? mergeInstances(leftNested, rightNested, depth + 1) : rightNested,
+                );
             }
             return merged;
         };
 
-        const instanceBindings = new Map<ts.Symbol, InstanceState>();
-        for (const symbol of new Set([...a.instanceBindings.keys(), ...b.instanceBindings.keys()])) {
-            const left = a.instanceBindings.get(symbol);
-            const right = b.instanceBindings.get(symbol);
-            const instance = left && right ? mergeInstances(left, right) : unknownBindingAlternative((left ?? right)!);
-            if (instance)
-                instanceBindings.set(
-                    symbol,
-                    (!left || !right) && instance.valueExpression
-                        ? { ...instance, valueExpression: undefined }
-                        : instance,
+        const mergeBindings = <K>(left: Map<K, InstanceState>, right: Map<K, InstanceState>): Map<K, InstanceState> => {
+            const merged = new Map<K, InstanceState>();
+            for (const [key, leftInstance] of left) {
+                const rightInstance = right.get(key);
+                merged.set(
+                    key,
+                    rightInstance
+                        ? mergeInstances(leftInstance, rightInstance)
+                        : unknownBindingAlternative(leftInstance),
                 );
-        }
+            }
+            for (const [key, rightInstance] of right) {
+                if (!left.has(key)) merged.set(key, unknownBindingAlternative(rightInstance));
+            }
+            return merged;
+        };
 
-        const moduleInstances = new Map<ts.Symbol, InstanceState>();
-        for (const symbol of new Set([...a.moduleInstances.keys(), ...b.moduleInstances.keys()])) {
-            const left = a.moduleInstances.get(symbol);
-            const right = b.moduleInstances.get(symbol);
-            const instance = left && right ? mergeInstances(left, right) : unknownBindingAlternative((left ?? right)!);
-            if (instance) moduleInstances.set(symbol, instance);
-        }
+        const instanceBindings = mergeBindings(a.instanceBindings, b.instanceBindings);
+        const moduleInstances = mergeBindings(a.moduleInstances, b.moduleInstances);
         let currentThisInstance: InstanceState | undefined;
         if (a.currentThisInstance && b.currentThisInstance) {
             currentThisInstance = mergeInstances(a.currentThisInstance, b.currentThisInstance);
@@ -1532,22 +1551,13 @@ export class TaintTracker {
             currentThisInstance = a.currentThisInstance ?? b.currentThisInstance;
         }
 
-        const expressionInstances = new Map<ts.Expression, InstanceState>();
-        for (const expression of new Set([...a.expressionInstances.keys(), ...b.expressionInstances.keys()])) {
-            const left = a.expressionInstances.get(expression);
-            const right = b.expressionInstances.get(expression);
-            const instance = left && right ? mergeInstances(left, right) : unknownBindingAlternative((left ?? right)!);
-            if (instance) expressionInstances.set(expression, instance);
-        }
+        const expressionInstances = mergeBindings(a.expressionInstances, b.expressionInstances);
         const completionValues = new Map<object, InstanceState>();
         const rebound = (instance: InstanceState): InstanceState => {
-            const origin = this.instanceOrigins.get(instance) ?? instance;
+            const origin = this.instanceOrigins.get(instance);
             for (const [left, byRight] of mergedInstances) {
                 for (const [right, merged] of byRight) {
-                    if (
-                        (this.instanceOrigins.get(left) ?? left) === origin &&
-                        (this.instanceOrigins.get(right) ?? right) === origin
-                    )
+                    if (this.instanceOrigins.get(left) === origin && this.instanceOrigins.get(right) === origin)
                         return merged;
                 }
             }
@@ -1645,6 +1655,11 @@ export class TaintTracker {
     }
 
     private mergeLoopStates(a: TaintState, b: TaintState): TaintState {
+        if (a.size === 0 && b.size === 0) {
+            const empty = forkTaintState(a);
+            this.normalizedStates.add(empty.storageIdentity);
+            return empty;
+        }
         if (
             a instanceof CopyOnWriteMap &&
             b instanceof CopyOnWriteMap &&
@@ -1671,6 +1686,19 @@ export class TaintTracker {
         const result = forkTaintState(merged);
         this.normalizedStates.add(result.storageIdentity);
         return result;
+    }
+
+    private mergeLoopValueTaints(
+        left: readonly TaintValue[] | undefined,
+        right: readonly TaintValue[] | undefined,
+    ): TaintValue[] {
+        if (!left?.length && !right?.length) return [];
+        if (!left?.length && right?.length === 1) return [right[0]];
+        if (!right?.length && left?.length === 1) return [left[0]];
+        const values = new Map<string, TaintValue>();
+        if (left) for (const taint of left) values.set(this.taintFactKey(taint), taint);
+        if (right) for (const taint of right) values.set(this.taintFactKey(taint), taint);
+        return [...values.values()];
     }
 
     /** Same declarations, each with the same captured taint. */
@@ -1702,6 +1730,11 @@ export class TaintTracker {
     }
 
     private taintFactKey(taint: TaintValue): string {
+        if (!taint.aggregatePropertyPath?.length && !taint.sanitizers?.length && !taint.nestedShellCommandLocation) {
+            // Ordinary propagation retains the source digest; qualified facts
+            // use a JSON-array key, so this prefix cannot collide with them.
+            return ":" + taint.sourceCacheKey;
+        }
         const cached = TaintTracker.loopTaintFactKeys.get(taint);
         if (cached != null) return cached;
 
@@ -2439,8 +2472,8 @@ export class TaintTracker {
         let eventState = registrations
             .map(({ environment }) => environment)
             .reduce((a, b) => this.mergeLoopAnalysisStates(a, b));
-        const byOrigin = new Map<InstanceState, { symbols: Set<ts.Symbol>; instances: InstanceState[] }>();
-        const symbolOrigins = new Map<ts.Symbol, Set<InstanceState>>();
+        const byOrigin = new Map<number, { symbols: Set<ts.Symbol>; instances: InstanceState[] }>();
+        const symbolOrigins = new Map<ts.Symbol, Set<number>>();
         for (const { environment, origins } of registrations) {
             for (const [symbol, instances] of origins) {
                 symbolOrigins.set(symbol, new Set([...(symbolOrigins.get(symbol) ?? []), ...instances]));
@@ -2482,8 +2515,7 @@ export class TaintTracker {
                                 const original = eventState.instanceBindings.get(symbol);
                                 if (
                                     !original ||
-                                    (this.instanceOrigins.get(instance) ?? instance) !==
-                                        (this.instanceOrigins.get(original) ?? original)
+                                    this.instanceOrigins.get(instance) !== this.instanceOrigins.get(original)
                                 )
                                     continue;
                                 for (const [alias, candidate] of eventState.instanceBindings) {
@@ -4380,7 +4412,7 @@ export class TaintTracker {
             const origins = new Map(previous?.origins);
             for (const symbol of environment.instanceBindings.keys()) {
                 const instance = this.instanceFieldState.get(symbol)!;
-                origins.set(symbol, new Set([...(origins.get(symbol) ?? []), instance]));
+                origins.set(symbol, new Set([...(origins.get(symbol) ?? []), this.instanceOrigins.identity(instance)]));
             }
             this.registeredCommandClosures.set(commandCallback, {
                 environment: previous ? this.mergeLoopAnalysisStates(previous.environment, environment) : environment,
@@ -8069,7 +8101,7 @@ export class TaintTracker {
         }
 
         // Strip quotes from module names: "child_process".exec → child_process.exec
-        const resolved = canonicalModuleApiName(fqn.replace(/"/g, ""));
+        const resolved = this.apiIdentity.canonicalName(fqn.replace(/"/g, ""));
         this.apiIdentity.resolvedNames.set(expr, resolved);
         return resolved;
     }

@@ -45,6 +45,31 @@ describe("InterproceduralAnalyzer entry-point isolation", () => {
         ).toBe(true);
     });
 
+    it("continues subtype indexing after disabling the native-sort model", () => {
+        const { checker, sourceFiles } = parseSource(
+            `
+            import { exec } from "child_process";
+            import { readFileSync } from "fs";
+            void Array.prototype;
+            interface Runner { run(value: string): void; }
+            class ShellRunner implements Runner {
+                run(value: string) { exec(value); }
+            }
+            export function activate(runner: Runner) {
+                runner.run(readFileSync('/state', 'utf8'));
+            }
+        `,
+            "/src/indexAfterPrototype.ts",
+        );
+        const analyzer = new InterproceduralAnalyzer(checker, vscodeExtensionSpec, 5);
+        analyzer.buildVSCodeCommandRegistry(sourceFiles);
+        analyzer.indexSubtypes(sourceFiles);
+        expect(analyzer.hasArrayPrototypeAccess()).toBe(true);
+        const result = analyzer.analyzeEntryPoints(analyzer.discoverEntryPoints(sourceFiles));
+        expect(result.skippedEntryPoints).toEqual([]);
+        expect(result.findings.some((finding) => finding.sinkLocation.text === "exec(value)")).toBe(true);
+    });
+
     it("skips a throwing entry point with a warning and still analyzes the rest", () => {
         // Two independent findings-producing entry points: a URI handler and
         // a command handler, each flowing tainted input into child_process.exec.

@@ -24,6 +24,7 @@ interface Snapshot {
     expressionInstances: Map<ts.Expression, InstanceState>;
     currentThisInstance?: InstanceState;
     cleanBindings: Set<ts.Symbol>;
+    completionValues?: Map<object, InstanceState>;
 }
 
 function symbol(name: string): ts.Symbol {
@@ -40,12 +41,30 @@ function tracker() {
         cloneLoopAnalysisState(source: Snapshot): Snapshot;
         mergeLoopAnalysisStates(a: Snapshot, b: Snapshot): Snapshot;
         mergeLoopStates(a: TaintState, b: TaintState): TaintState;
+        taintFactKey(value: ReturnType<typeof createTaint>): string;
     };
 }
 
 beforeAll(initTaintValueHashing);
 
 describe("state sharing ownership", () => {
+    it("shares empty storage by ownership policy without sharing later writes", () => {
+        const first = new CopyOnWriteMap<string, number>();
+        const second = new CopyOnWriteMap<string, number>();
+        expect(first.storageIdentity).toBe(second.storageIdentity);
+        const iterator = first.entries();
+        const branch = first.fork();
+        first.set("value", 1);
+        expect([...iterator]).toEqual([["value", 1]]);
+        expect(second.size).toBe(0);
+        expect(branch.size).toBe(0);
+        branch.set("other", 2);
+        expect(first.has("other")).toBe(false);
+        const owned = new CopyOnWriteMap<string, readonly number[]>(undefined, (values) => Object.freeze([...values]));
+        const unowned = new CopyOnWriteMap<string, readonly number[]>();
+        expect(owned.storageIdentity).not.toBe(unowned.storageIdentity);
+    });
+
     it("shares unchanged storage and detaches on set, delete, clear and restore", () => {
         const state = new CopyOnWriteMap([
             ["first", 1],
@@ -247,5 +266,112 @@ describe("state sharing ownership", () => {
         branch.set(key, [first, first, taint("second")]);
         expect(analyzer.mergeLoopStates(normalized, branch).get(key)).toHaveLength(2);
         expect(normalized.get(key)).toEqual([first]);
+    });
+
+    it("keeps source-only facts separate from qualified facts", () => {
+        const analyzer = tracker();
+        const value = taint("source");
+        const plain = analyzer.taintFactKey(value);
+        expect(analyzer.taintFactKey({ ...value, aggregatePropertyPath: [], sanitizers: [] })).toBe(plain);
+        expect(analyzer.taintFactKey({ ...value, aggregatePropertyPath: ["field"] })).not.toBe(plain);
+        expect(
+            analyzer.taintFactKey({
+                ...value,
+                nestedShellCommandLocation: { fileName: "/src/shell.ts", line: 1, column: 1 },
+            }),
+        ).not.toBe(plain);
+        const qualified = analyzer.taintFactKey({ ...value, aggregatePropertyPath: ["field"] });
+        expect(analyzer.taintFactKey({ ...value, sourceCacheKey: qualified })).not.toBe(qualified);
+    });
+
+    it("preserves cyclic aliases across every joined root without changing the inputs", () => {
+        const rootSymbol = symbol("root");
+        const alias = symbol("alias");
+        const childSymbol = symbol("child");
+        const valueSymbol = symbol("value");
+        const expression = ts.factory.createIdentifier("value");
+        const completion = {};
+        const make = (name: string): Snapshot => {
+            const root = createInstanceState();
+            const child = createInstanceState();
+            child.fields.set(valueSymbol, [taint(name)]);
+            root.fieldInstances.set(childSymbol, child);
+            root.elementInstances.set("0", child);
+            child.fieldInstances.set(rootSymbol, root);
+            return {
+                taints: forkTaintState(new Map()),
+                instanceBindings: new Map([
+                    [rootSymbol, root],
+                    [alias, child],
+                ]),
+                moduleInstances: new Map([[alias, child]]),
+                expressionInstances: new Map([[expression, child]]),
+                currentThisInstance: child,
+                cleanBindings: new Set(),
+                completionValues: new Map([[completion, child]]),
+            };
+        };
+        const left = make("left");
+        const right = make("right");
+        const merged = tracker().mergeLoopAnalysisStates(left, right);
+        const root = merged.instanceBindings.get(rootSymbol)!;
+        const child = merged.instanceBindings.get(alias)!;
+        expect(root.fieldInstances.get(childSymbol)).toBe(child);
+        expect(root.elementInstances.get("0")).toBe(child);
+        expect(child.fieldInstances.get(rootSymbol)).toBe(root);
+        expect(merged.moduleInstances.get(alias)).toBe(child);
+        expect(merged.expressionInstances.get(expression)).toBe(child);
+        expect(merged.currentThisInstance).toBe(child);
+        expect(merged.completionValues?.get(completion)).toBe(child);
+        expect(child.fields.get(valueSymbol)?.map((value) => value.source.pattern)).toEqual(["left", "right"]);
+        child.fields.clear();
+        expect(left.instanceBindings.get(alias)?.fields.get(valueSymbol)).toHaveLength(1);
+        expect(right.instanceBindings.get(alias)?.fields.get(valueSymbol)).toHaveLength(1);
+    });
+
+    it("preserves metadata normalization and the last representative of a boxed taint fact", () => {
+        const key = symbol("root");
+        const declarations = ts
+            .createSourceFile("classes.ts", "class First {} class Second {}", ts.ScriptTarget.ES2020, true)
+            .statements.filter(ts.isClassDeclaration);
+        const valueExpression = ts.factory.createStringLiteral("value");
+        const shared = taint("shared");
+        const other = taint("other");
+        const laterShared = taint("shared");
+        const left = createInstanceState();
+        const right = createInstanceState();
+        left.apiTypes = ["z", "a", "z"];
+        right.apiTypes = ["a", "b"];
+        left.classDeclarations = [declarations[0], declarations[0]];
+        right.classDeclarations = [declarations[1], declarations[0]];
+        left.hostCallback = right.hostCallback = "continuation";
+        left.valueExpression = right.valueExpression = valueExpression;
+        left.taintedElementsFromIndex = 4;
+        right.taintedElementsFromIndex = 1;
+        left.valueTaints = [shared, other];
+        right.valueTaints = [laterShared];
+        const snapshot = (instance: InstanceState): Snapshot => ({
+            taints: forkTaintState(new Map()),
+            instanceBindings: new Map([[key, instance]]),
+            moduleInstances: new Map(),
+            expressionInstances: new Map(),
+            cleanBindings: new Set(),
+        });
+        const analyzer = tracker();
+        const merged = analyzer.mergeLoopAnalysisStates(snapshot(left), snapshot(right)).instanceBindings.get(key)!;
+        expect(merged.apiTypes).toEqual(["a", "b", "z"]);
+        expect(merged.classDeclarations).toEqual(declarations);
+        expect(merged.classDeclarationsUnknown).toBeUndefined();
+        expect(merged.hostCallback).toBe("continuation");
+        expect(merged.valueExpression).toBe(valueExpression);
+        expect(merged.taintedElementsFromIndex).toBe(1);
+        expect(merged.valueTaints).toEqual([laterShared, other]);
+        expect(merged.valueTaints?.[0]).toBe(laterShared);
+        const uncertain = analyzer
+            .mergeLoopAnalysisStates(snapshot(left), snapshot(createInstanceState()))
+            .instanceBindings.get(key)!;
+        expect(uncertain.classDeclarationsUnknown).toBe(true);
+        expect(uncertain.hostCallback).toBeUndefined();
+        expect(uncertain.valueExpression).toBeUndefined();
     });
 });
