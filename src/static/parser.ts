@@ -7,6 +7,7 @@
 
 import * as ts from "typescript";
 import * as path from "path";
+import { getCachedTypeChecker } from "./checkerCache";
 import { InlineDeclarationCache } from "./inlineDeclarationCache";
 
 const inlineDeclarations = new InlineDeclarationCache();
@@ -121,7 +122,7 @@ export function parseProject(projectDir: string, excludePaths: string[] = []): P
         });
     }
 
-    const checker = program.getTypeChecker();
+    const checker = getCachedTypeChecker(program.getTypeChecker());
     const sourceFiles = program
         .getSourceFiles()
         .filter((sf) => !sf.isDeclarationFile && !sf.fileName.includes("node_modules") && !isExcluded(sf.fileName));
@@ -185,7 +186,7 @@ function parseInlineSource(source: string, fileName: string, declarations?: Inli
     };
 
     const program = ts.createProgram([fileName], options, compilerHost);
-    const checker = program.getTypeChecker();
+    const checker = getCachedTypeChecker(program.getTypeChecker());
     const sourceFiles = program.getSourceFiles().filter((sf) => !sf.isDeclarationFile);
 
     return { program, checker, sourceFiles };
