@@ -262,7 +262,8 @@ function computeSappHandle(filename: string, callable: string, finding: TaintFin
 
 /** The named scopes enclosing the sink, without the site itself. */
 function sinkScope(sinkSite: string): string {
-    return sinkSite.slice(0, sinkSite.lastIndexOf(">"));
+    const separator = sinkSite.lastIndexOf(">");
+    return separator === -1 ? "" : sinkSite.slice(0, separator);
 }
 
 /** Short stable id used to connect issue traces with standalone trace frames. */
