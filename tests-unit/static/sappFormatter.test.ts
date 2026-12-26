@@ -123,4 +123,20 @@ describe("SAPP source trace frames", () => {
             fs.rmSync(directory, { recursive: true, force: true });
         }
     });
+
+    it("returns an empty scope when sinkSite has no '>' separator", () => {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), "sapp-formatter-"));
+        try {
+            const output = path.join(directory, "out.sapp");
+            writeFindingsSappStream(output, [{ ...finding, sinkSite: "exec" }]);
+            const [issue] = fs
+                .readFileSync(output, "utf8")
+                .trim()
+                .split("\n")
+                .map((line) => JSON.parse(line));
+            expect(issue.callable).toBe("b.ts::");
+        } finally {
+            fs.rmSync(directory, { recursive: true, force: true });
+        }
+    });
 });
